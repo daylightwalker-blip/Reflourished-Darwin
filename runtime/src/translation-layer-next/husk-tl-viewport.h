@@ -13,6 +13,21 @@
 #ifndef HUSK_TL_VIEWPORT_H
 #define HUSK_TL_VIEWPORT_H
 
+#include <math.h>
+
+/* A landscape surface with the nearest supported aspect to the available
+ * rectangle. Keep the dimensions in surface pixels so input and EGL agree. */
+static inline void tl_viewport_adapt_pixels(double w, double h, double scale,
+                                            double min_aspect, double max_aspect,
+                                            int *gw, int *gh)
+{
+    if (w <= 0 || h <= 0 || scale <= 0) return;
+    double aspect = fmin(fmax(w / h, min_aspect), max_aspect);
+    double width = fmin(w, h * aspect);
+    *gw = (int)lround(width * scale);
+    *gh = (int)lround(width / aspect * scale);
+}
+
 /* The rectangle of the window's size that the game is drawn in. The game's
  * own shape is gw x gh (its pixels); the window is w x h (its points). The
  * rectangle is centred, and it is the largest one of the game's shape that
@@ -65,12 +80,11 @@ static inline int tl_viewport_map(double px, double py,
  * presentation. Core Animation composites the complete Metal drawable, including
  * depth/stencil rendering, without intercepting any guest GL state or imports.
  * Call on the UI thread; never set this layer's frame elsewhere. */
-static inline void tl_viewport_present(CAMetalLayer *layer, double w, double h,
-                                       double gw, double gh, double contents_scale)
+static inline void tl_viewport_present_rect(CAMetalLayer *layer, CGRect rect,
+                                            double gw, double gh, double contents_scale)
 {
-    double x, y, vw, vh;
-    if (contents_scale <= 0 || !tl_viewport_fit(w, h, gw, gh, &x, &y, &vw, &vh)) return;
-    double s = vw * contents_scale / gw;
+    if (contents_scale <= 0 || gw <= 0 || gh <= 0 || CGRectIsEmpty(rect)) return;
+    double s = rect.size.width * contents_scale / gw;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.anchorPoint = CGPointZero;
@@ -78,8 +92,16 @@ static inline void tl_viewport_present(CAMetalLayer *layer, double w, double h,
     layer.contentsScale = contents_scale;
     layer.drawableSize = CGSizeMake(gw, gh);
     layer.affineTransform = CGAffineTransformMakeScale(s, s);
-    layer.position = CGPointMake(x, y);
+    layer.position = rect.origin;
     [CATransaction commit];
+}
+
+static inline void tl_viewport_present(CAMetalLayer *layer, double w, double h,
+                                       double gw, double gh, double contents_scale)
+{
+    double x, y, vw, vh;
+    if (tl_viewport_fit(w, h, gw, gh, &x, &y, &vw, &vh))
+        tl_viewport_present_rect(layer, CGRectMake(x, y, vw, vh), gw, gh, contents_scale);
 }
 #endif
 

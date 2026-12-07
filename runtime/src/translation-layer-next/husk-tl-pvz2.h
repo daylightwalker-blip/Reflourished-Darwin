@@ -123,6 +123,12 @@ void tl_pvz2_set_paused(bool paused);
  * mode never calls it, because there the surface keeps the game's own size. */
 void tl_pvz2_set_surface_size(int w, int h);
 
+/* On iOS, input can follow a new surface after the guest draws at that size. */
+bool tl_pvz2_surface_presented(int w, int h);
+/* Ask the GL thread to validate the app geometry before attempting a resize. */
+bool tl_pvz2_can_resize_surface(void);
+bool tl_pvz2_surface_resize_rejected(void);
+
 /* The frame rate. The display's own maximum (120 on an iPad Pro), and the
  * rate the host presents at -- which the game's own "Target 60 FPS" setting
  * chooses, through Graphics_SetFramerate. */

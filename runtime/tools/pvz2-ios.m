@@ -303,6 +303,7 @@ done:
 static tl_ga_config g_cfg;
 static atomic_bool g_ready;
 static int g_w, g_h;
+static int g_display_w, g_display_h;
 static UIWindowScene *g_scene;
 static int g_orientation = 4;          /* the guest's vocabulary: 4 landscape, 3 landscape flipped */
 static UIDeviceOrientation _last_device_orientation = UIDeviceOrientationUnknown;
@@ -500,6 +501,7 @@ static void packet_take_in_hand(double x, double y)
 @interface PVZ2View : UIView
 - (void)updateViewport:(const char *)reason;
 - (void)updateSafeInsets;
+- (void)prepareLaunchSurface;
 - (void)badgeKeyPressed;
 @property(nonatomic, strong) CAMetalLayer *metal;
 @end
@@ -515,7 +517,6 @@ static void metal_paused(bool paused)
     tl_log_line("ios: the layer %s", paused ? "released its drawable" : "asks for drawables again");
 }
 
-static CGRect _lastViewport;
 enum { IOS_BADGE_COUNT = TL_PVZ2_BADGE_SLOTS + 3 + TL_PVZ2_BADGE_POWERUPS };
 static CALayer *ios_badge_boxes[IOS_BADGE_COUNT];
 static CATextLayer *ios_badge_text[IOS_BADGE_COUNT];
@@ -533,7 +534,18 @@ static NSString *ios_badge_label(int i)
     return strcmp(key, "Tab") == 0 ? @"⇥" : @(key);
 }
 
-@implementation PVZ2View
+@implementation PVZ2View {
+    CGRect _viewport;
+    NSMapTable<UITouch *, NSValue *> *_down;
+    NSMapTable<UITouch *, NSNumber *> *_ids;
+    __weak UITouch *_carrier;
+    BOOL _launchPrepared;
+    BOOL _compactAtLaunch;
+    BOOL _resizePending;
+    int _previousWidth, _previousHeight;
+    int _candidateWidth, _candidateHeight;
+    CFTimeInterval _candidateSince;
+}
 /* The view's own layer is a plain one, and the Metal layer lives inside it.
  * UIKit owns the view's layer -- it sets its frame to the view's bounds on
  * every layout pass -- so the Metal layer, whose frame is the game's
@@ -550,8 +562,7 @@ static NSString *ios_badge_label(int i)
         metal.pixelFormat = MTLPixelFormatBGRA8Unorm;
         metal.framebufferOnly = YES;
         metal.contentsScale = [UIScreen mainScreen].scale;
-        /* The drawable is the game's own size and never changes, so the
-         * guest's layout never changes with the window's shape. */
+        /* The drawable starts at the game's launch size. */
         metal.drawableSize = CGSizeMake(g_w, g_h);
         /* The layer is the game's own size, in points: a CAMetalLayer draws a
          * drawable one to one and *crops* the part that does not fit, so the
@@ -565,6 +576,8 @@ static NSString *ios_badge_label(int i)
          * it asks for more, and a tap made while another finger was down never
          * reached the game. */
         self.multipleTouchEnabled = YES;
+        _down = [NSMapTable weakToStrongObjectsMapTable];
+        _ids = [NSMapTable weakToStrongObjectsMapTable];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(badgeKeyboardDisconnected:)
                                                      name:GCKeyboardDidDisconnectNotification object:nil];
     }
@@ -644,46 +657,117 @@ static NSString *ios_badge_label(int i)
     [super pressesBegan:presses withEvent:event];
 }
 
-/* The game keeps its aspect ratio: whatever shape the window is, the game is
- * drawn in the largest rectangle of that shape that fits, and the rest of the
- * window is black. The window can be made narrow, but the game is never
- * cropped and never stretched. (The arithmetic is in husk-tl-viewport.h, and
- * it is tested: scripts/viewport-test.c.) */
-- (CGRect)gameRect
+/* A compact landscape phone window needs a different guest layout from a
+ * conventional phone display. Use the scene's actual view, including when
+ * UIKit keeps the same UIScreen object through the change. */
+- (BOOL)hasCompactPhoneWindow
 {
-    double x, y, w, h;
-    if (!tl_viewport_fit(self.bounds.size.width, self.bounds.size.height, g_w, g_h, &x, &y, &w, &h))
-        return CGRectMake(0, 0, 0, 0);
-    return CGRectMake(x, y, w, h);
+    CGSize size = self.bounds.size;
+    return self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+           size.height > 0 && size.width >= size.height &&
+           size.width / size.height < 16.0 / 9.0 - 0.01;
 }
 
-/* The viewport: the game's own rectangle inside the window. The game keeps
- * its aspect ratio, so the rectangle is the largest one of that shape that
- * fits the window, and the rest of the window is black -- in a portrait
- * window the game is a landscape strip with bars above and below.
- *
- * It is recomputed from the window's *current* shape, and checked on every
- * frame: the window can change shape while the app is in the background (the
- * system resizes it then), and a viewport left over from that shape shows the
- * game cropped into a corner. */
+- (CGRect)presentationBounds
+{
+    if ([self hasCompactPhoneWindow]) return UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
+    if (_compactAtLaunch) {
+        /* The guest reads its cutout once at boot. When it booted inside the safe
+         * area, keep the outer display's cutout clear through presentation. */
+        UIEdgeInsets safe = self.safeAreaInsets;
+        return UIEdgeInsetsInsetRect(self.bounds, UIEdgeInsetsMake(0, safe.left, 0, safe.right));
+    }
+    return self.bounds;
+}
+
+- (void)phoneSurfaceWidth:(int *)width height:(int *)height
+{
+    CGSize size = self.bounds.size;
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
+        size.height <= 0 || size.width < size.height) return;
+    if (![self hasCompactPhoneWindow] && g_display_h >= 100 &&
+        (double)g_display_w / g_display_h >= 16.0 / 9.0 - 0.01) {
+        *width = g_display_w;
+        *height = g_display_h;
+        return;
+    }
+    CGSize area = [self presentationBounds].size;
+    CGFloat scale = self.window.windowScene.screen.nativeScale;
+    if (scale <= 0) scale = self.metal.contentsScale;
+    /* These are the bounds used by the desktop host's Adapt mode. */
+    tl_viewport_adapt_pixels(area.width, area.height, scale, 4.0 / 3.0, 21.0 / 9.0,
+                             width, height);
+}
+
+- (void)prepareLaunchSurface
+{
+    _compactAtLaunch = [self hasCompactPhoneWindow];
+    [self phoneSurfaceWidth:&g_w height:&g_h];
+    [self updateViewport:"before starting the game"];
+    [self updateSafeInsets];
+    _launchPrepared = YES;
+}
+
+- (void)cancelTouchesForResize
+{
+    for (UITouch *touch in _ids) {
+        CGPoint last = [_down objectForKey:touch].CGPointValue;
+        tl_pvz2_touch(4, [_ids objectForKey:touch].intValue, (float)last.x, (float)last.y);
+    }
+    [_ids removeAllObjects];
+    [_down removeAllObjects];
+    _carrier = nil;
+    if (atomic_exchange(&g_packet_in_hand, 0)) {
+        atomic_fetch_add(&g_packet_hand_generation, 1);
+        tl_pvz2_touch_injected(4, 1, 0, 0);
+    }
+}
+
+/* Fit the current surface on every geometry change. Change the guest's layout
+ * only after startup and once the window settles. */
 - (void)updateViewport:(const char *)reason
 {
-    CGRect r = [self gameRect];
-    if (r.size.width <= 0) return;
-    /* The Metal layer is the game's own size, and it is *scaled* to the
-     * game's rectangle in the window: the game keeps its aspect, and the
-     * rest of the window is black. (Setting the layer's frame instead would
-     * crop the drawable -- a CAMetalLayer draws a drawable one to one.) */
+    if (_resizePending && tl_pvz2_surface_resize_rejected()) {
+        g_w = _previousWidth;
+        g_h = _previousHeight;
+        _resizePending = NO;
+        tl_log_line("ios: the guest refused the surface resize; using the previous layout");
+    }
+    if (_resizePending && tl_pvz2_surface_presented(g_w, g_h)) _resizePending = NO;
+    int width = g_w, height = g_h;
+    if (_launchPrepared && tl_pvz2_started()) [self phoneSurfaceWidth:&width height:&height];
+    CFTimeInterval now = CACurrentMediaTime();
+    if (width != _candidateWidth || height != _candidateHeight) {
+        _candidateWidth = width;
+        _candidateHeight = height;
+        _candidateSince = now;
+    }
+    BOOL resize = !_resizePending && width >= 100 && height >= 100 &&
+                  (width != g_w || height != g_h) && now - _candidateSince >= 0.15 &&
+                  tl_pvz2_can_resize_surface();
+    CGRect area = [self presentationBounds];
+    double x, y, w, h;
+    if (!tl_viewport_fit(area.size.width, area.size.height,
+                         resize ? width : g_w, resize ? height : g_h, &x, &y, &w, &h)) return;
+    CGRect r = CGRectMake(area.origin.x + x, area.origin.y + y, w, h);
+    if (resize) {
+        [self cancelTouchesForResize];
+        _previousWidth = g_w;
+        _previousHeight = g_h;
+        g_w = width;
+        g_h = height;
+        _resizePending = YES;
+    }
     CAMetalLayer *m = self.metal;
-    tl_viewport_present(m, self.bounds.size.width, self.bounds.size.height,
-                        g_w, g_h, m.contentsScale);
-    CGFloat scale = m.affineTransform.a;
-    if (CGRectEqualToRect(r, _lastViewport)) return;
-    _lastViewport = r;
+    if (!resize && CGRectEqualToRect(r, _viewport) &&
+        CGSizeEqualToSize(m.drawableSize, CGSizeMake(g_w, g_h))) return;
+    tl_viewport_present_rect(m, r, g_w, g_h, m.contentsScale);
+    _viewport = r;
+    if (resize) tl_pvz2_set_surface_size(g_w, g_h);
     tl_log_line("ios: the viewport is %.0fx%.0f at (%.0f,%.0f) in a %.0fx%.0f window, "
-                "the layer scaled to %.4f (%s)",
+                "surface %dx%d, the layer scaled to %.4f (%s)",
                 r.size.width, r.size.height, r.origin.x, r.origin.y,
-                self.bounds.size.width, self.bounds.size.height, scale, reason);
+                self.bounds.size.width, self.bounds.size.height, g_w, g_h, m.affineTransform.a, reason);
 }
 
 /* The screen's cutout, for the game: the part of the game's rectangle that the
@@ -696,12 +780,13 @@ static NSString *ios_badge_label(int i)
 static int _lastSafe[2] = { -1, -1 };
 - (void)updateSafeInsets
 {
-    CGRect r = [self gameRect];
+    if (_launchPrepared && self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone) return;
+    CGRect r = _viewport;
     if (r.size.width <= 0) return;
     UIEdgeInsets sa = self.safeAreaInsets;
     double px = (double)g_w / r.size.width;
-    double left = fmax(0, sa.left - r.origin.x);
-    double right = fmax(0, sa.right - (self.bounds.size.width - CGRectGetMaxX(r)));
+    double left = fmax(0, sa.left - (r.origin.x - CGRectGetMinX(self.bounds)));
+    double right = fmax(0, sa.right - (CGRectGetMaxX(self.bounds) - CGRectGetMaxX(r)));
     int l = (int)lround(left * px), rt = (int)lround(right * px);
     if (l == _lastSafe[0] && rt == _lastSafe[1]) return;
     _lastSafe[0] = l; _lastSafe[1] = rt;
@@ -714,6 +799,7 @@ static int _lastSafe[2] = { -1, -1 };
 - (void)safeAreaInsetsDidChange
 {
     [super safeAreaInsetsDidChange];
+    [self updateViewport:"the safe area changed"];
     [self updateSafeInsets];
 }
 
@@ -742,8 +828,8 @@ static int _lastSafe[2] = { -1, -1 };
 
 - (void)send:(NSSet<UITouch *> *)touches phase:(int)phase
 {
-    if (!atomic_load(&g_ready)) return;
-    CGRect r = [self gameRect];
+    if (!atomic_load(&g_ready) || _resizePending) return;
+    CGRect r = _viewport;
     if (r.size.width <= 0 || r.size.height <= 0) return;
     /* The fingers the game has down, and where each last was in the picture. A
      * touch that starts outside the game's picture (on a black bar) is no touch
@@ -752,8 +838,7 @@ static int _lastSafe[2] = { -1, -1 };
      * down inside, and is sent where it last was. A dropped let-go left the game
      * a finger down for good, and then every later tap did nothing (the Mac
      * host does the same for the mouse). */
-    static NSMapTable<UITouch *, NSValue *> *down;
-    if (!down) down = [NSMapTable weakToStrongObjectsMapTable];
+    NSMapTable<UITouch *, NSValue *> *down = _down;
     /* Each finger keeps its own id from its press to its let-go, so the game can
      * tell two fingers apart: a tap with a second finger while the first holds
      * a plant is a second finger, not the first one jumping. The player's
@@ -761,11 +846,9 @@ static int _lastSafe[2] = { -1, -1 };
      * the packet they put in hand), so a shortcut never takes over a finger the
      * player has down. */
     enum { FINGER_FIRST = 2, FINGER_LAST = 7 };
-    static NSMapTable<UITouch *, NSNumber *> *ids;
-    if (!ids) ids = [NSMapTable weakToStrongObjectsMapTable];
+    NSMapTable<UITouch *, NSNumber *> *ids = _ids;
     /* The finger that carries a packet the keyboard put in hand: the first one
      * that goes down after it. Another finger is just a finger. */
-    static __weak UITouch *carrier;
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
         /* The game's own pixels: the same rectangle the game is drawn in, so a
@@ -780,9 +863,9 @@ static int _lastSafe[2] = { -1, -1 };
         }
         bool ends = phase == 3 || phase == 4;
         if (phase == 0) keyboard_touch_began();
-        if (phase == 0 && atomic_load(&g_packet_in_hand) && !carrier) carrier = t;
-        if (carrier == t) {
-            if (ends) { carrier = nil; [down removeObjectForKey:t]; }
+        if (phase == 0 && atomic_load(&g_packet_in_hand) && !_carrier) _carrier = t;
+        if (_carrier == t) {
+            if (ends) { _carrier = nil; [down removeObjectForKey:t]; }
             else [down setObject:[NSValue valueWithCGPoint:CGPointMake(gx, gy)] forKey:t];
             /* The packet went back into the bank while this finger was down:
              * the rest of its gesture has nothing to carry. */
@@ -871,7 +954,9 @@ static UIInterfaceOrientationMask allowed_orientations(void)
     [(PVZ2View *)self.view updateViewport:"the window is turning"];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         [(PVZ2View *)self.view updateViewport:"the window is turning"];
-    } completion:nil];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [(PVZ2View *)self.view updateViewport:"the window finished turning"];
+    }];
 }
 - (BOOL)prefersStatusBarHidden { return YES; }
 /* The home indicator stays (dimmed): when it hides, the system ignores the
@@ -1884,12 +1969,13 @@ static NSDictionary *obb_info(void)
         int dw = 0, dh = 0;
         display_size_pixels(windowScene, &dw, &dh);
         if (dw >= 100 && dh >= 100) {
-            g_w = dw;
-            g_h = dh;
+            g_w = g_display_w = dw;
+            g_h = g_display_h = dh;
             tl_log_line("ios: the guest's surface is created at %dx%d from the display", g_w, g_h);
             tl_pvz2_set_surface_size(g_w, g_h);
         }
     }
+    [(PVZ2View *)self.window.rootViewController.view updateViewport:"the scene geometry changed"];
 }
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
@@ -1931,7 +2017,8 @@ static NSDictionary *obb_info(void)
     {
         int dw = 0, dh = 0;
         display_size_pixels(windowScene, &dw, &dh);
-        g_w = dw; g_h = dh;
+        g_w = g_display_w = dw;
+        g_h = g_display_h = dh;
         if (g_w >= 100 && g_h >= 100)
             tl_log_line("ios: the guest's surface is created at %dx%d from the display", g_w, g_h);
         else
@@ -1991,7 +2078,8 @@ static NSDictionary *obb_info(void)
         double long_side = MAX(display_w, display_h);
         double short_side = MIN(display_w, display_h);
         UISceneSizeRestrictions *limits = windowScene.sizeRestrictions;
-        if (limits) {
+        if (limits && UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad &&
+            g_w >= 100 && g_h >= 100) {
             limits.minimumSize = CGSizeMake(long_side * 0.4, short_side * 0.4);
             limits.maximumSize = CGSizeMake(long_side, long_side);
             tl_log_line("ios: the window may be %.0fx%.0f to %.0fx%.0f points",
@@ -2036,8 +2124,8 @@ static NSDictionary *obb_info(void)
     for (UIScreen *s in UIScreen.screens)
         tl_log_line("ios: screen %.0fx%.0f scale %.1f",
                     CGRectGetWidth(s.bounds), CGRectGetHeight(s.bounds), s.scale);
-    /* The guest's surface is created from the DISPLAY's shape, never from the
-     * window the scene happens to start in.
+    /* The iPad guest's surface is created from the DISPLAY's shape, never from
+     * the window the scene happens to start in.
      *
      * The guest reads its size once, at start-up, and keeps it: its aspect and
      * its touch mapping are frozen there. So a scene that starts in a small
@@ -2125,9 +2213,11 @@ static NSDictionary *obb_info(void)
 {
     NSString *egl = [[NSBundle mainBundle].privateFrameworksPath stringByAppendingPathComponent:@"libANGLE-shared.dylib"];
     snprintf(g_egl, sizeof(g_egl), "%s", egl.UTF8String);
-    tl_log_line("ios: apk=%s data=%s egl=%s surface=%dx%d", g_apk, g_data, g_egl, g_w, g_h);
 
     PVZ2View *view = (PVZ2View *)vc.view;
+    [view layoutIfNeeded];
+    [view prepareLaunchSurface];
+    tl_log_line("ios: apk=%s data=%s egl=%s surface=%dx%d", g_apk, g_data, g_egl, g_w, g_h);
     /* The Metal layer is the view's own sublayer now (see PVZ2View). */
     CAMetalLayer *layer = view.metal;
     /* The display's own maximum: the game's "Target 60 FPS" setting means
@@ -2146,10 +2236,6 @@ static NSDictionary *obb_info(void)
     tl_pvz2_set_low_memory_warning(lowmem && lowmem[0] == '1');
     tl_log_line("ios: the display can do %d fps, and that is what the game's setting asks for", top);
     [view becomeFirstResponder];
-    /* The game asks for the cutout once, while it starts: it has to be known now. */
-    [view layoutIfNeeded];
-    [view updateSafeInsets];
-
     g_cfg = (tl_ga_config){ .apk_path = g_apk, .data_dir = g_data, .package_name = "com.ea.game.pvz2_rfl",
                             .width = g_w, .height = g_h, .metal_layer = (__bridge void *)layer,
                             .angle_egl = g_egl, .angle_gles = NULL, .frame_dir = NULL, .frame_every = 0 };

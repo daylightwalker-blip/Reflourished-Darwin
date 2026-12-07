@@ -45,9 +45,7 @@
 #include <uuid/uuid.h>
 #include <mach/mach.h>
 #if !TARGET_OS_IPHONE && !defined(_WIN32)
-/* The mach_vm calls are not available on iOS (mach_vm.h says so). The app
- * object is only looked for on the Mac, where the surface's size can change;
- * on the iPad the surface is the game's own size for ever. */
+/* The mach_vm calls used by the Mac's heap search are unavailable on iOS. */
 #include <mach/mach_vm.h>
 #define PVZ2_HAVE_MACH_VM 1
 #endif
@@ -2887,6 +2885,7 @@ static int lc_take_request(int *seq_out);
 static void lc_report_done(int seq);
 /* The guest's app object (the LawnApp) and the way to reach it: the driver's
  * own global holds the driver, and the driver holds the app at +0x98. */
+#define GUEST_DRIVER_GLOBAL 0x25a4e50
 static void *guest_app_object(void);
 static atomic_ullong g_app_object;
 /* The orientation change, posted from the host's thread and done on the game's
@@ -4291,6 +4290,11 @@ static void pump_once(const char *when)
 
 /* The size the guest has been told about (the width in the top half). */
 static atomic_ullong g_told_size;
+#if TARGET_OS_IPHONE
+static atomic_ullong g_presented_size;
+static atomic_bool g_resize_probe;
+static atomic_bool g_resize_rejected;
+#endif
 
 /* The size that is in the guest's app object as far as the host knows: the
  * start-up size when the object was found, and the last size the host put
@@ -4312,7 +4316,9 @@ static atomic_int g_finder_running;
 /* When the last attempt to tell the guest its size was made. A failed tell is
  * retried, but not on every frame: the retry is a handful of system calls and
  * a line in the log, and at sixty frames a second that is a flood. */
+#if !TARGET_OS_IPHONE
 static double g_last_tell;
+#endif
 
 /* Read a word out of the guest's memory without the risk of a fault: the
  * kernel says "not readable" instead of killing the process. */
@@ -4553,19 +4559,31 @@ static bool guest_write_u64(uint64_t addr, uint64_t value)
                                       &value, sizeof value, &wrote) &&
            wrote == sizeof value;
 }
-#else /* not iOS: the guest's app object cannot be found there */
-/* The mach_vm calls do not exist on iOS (mach_vm.h says so), so the app
- * object's address cannot be found and the screen size cannot be written into
- * it. That is no loss on the iPad: its surface is the game's own size for
- * ever, so there is never a new size to tell the guest about. */
+#else
+/* iOS finds the object through the driver global, on the GL thread. */
 static bool guest_read(uint64_t addr, void *out, size_t size)
-{ (void)addr; (void)out; (void)size; return false; }
-static uint64_t guest_app_find(int start_w, int start_h, bool writable_only)
-{ (void)start_w; (void)start_h; (void)writable_only; return 0; }
+{
+    volatile bool ok = false;
+    guest_guard_enter();
+    if (sigsetjmp(g_guest_jmp, 1) == 0) ok = guest_read_bytes_raw(addr, out, size);
+    guest_guard_leave();
+    return ok;
+}
+static bool guest_write(uint64_t addr, const void *value, size_t size)
+{
+    volatile bool ok = false;
+    guest_guard_enter();
+    if (sigsetjmp(g_guest_jmp, 1) == 0) {
+        memcpy((void *)(uintptr_t)addr, value, size);
+        ok = true;
+    }
+    guest_guard_leave();
+    return ok;
+}
 static bool guest_write_u32(uint64_t addr, int32_t value)
-{ (void)addr; (void)value; return false; }
+{ return guest_write(addr, &value, sizeof value); }
 static bool guest_write_u64(uint64_t addr, uint64_t value)
-{ (void)addr; (void)value; return false; }
+{ return guest_write(addr, &value, sizeof value); }
 #endif /* PVZ2_HAVE_MACH_VM */
 
 /* The thread that looks for it: the game must not stop while the memory is
@@ -5686,6 +5704,7 @@ static void guest_cursor_check(void)
                 ok && x == grid[0] && y == grid[1] ? "match" : "MISMATCH");
 }
 
+#if !TARGET_OS_IPHONE
 static void *guest_app_finder(void *arg)
 {
     (void)arg;
@@ -5758,6 +5777,7 @@ static void start_app_finder(void)
         atomic_store(&g_finder_running, 0);
     }
 }
+#endif
 
 
 /* Is this still the guest's app object?
@@ -5794,6 +5814,39 @@ static bool guest_app_is_ours(uint64_t app)
     return size_fields[1] == (int)design_h;
 }
 
+#if TARGET_OS_IPHONE
+static void ios_find_resize_app(void)
+{
+    uint64_t candidates[2] = {0};
+    volatile bool readable = false;
+    guest_guard_enter();
+    if (sigsetjmp(g_guest_jmp, 1) == 0) {
+        void *slot = tl_aot_guest_data_ptr_any(GUEST_DRIVER_GLOBAL);
+        candidates[0] = (uint64_t)(uintptr_t)guest_app_object();
+        if (slot) candidates[1] = *(uint64_t *)slot;
+        readable = true;
+    }
+    guest_guard_leave();
+    if (!readable) return;
+
+    uint64_t expect = atomic_load(&g_app_packed);
+    if (!expect) {
+        uint64_t start = atomic_load(&P.start_wh);
+        expect = (start << 32) | (start >> 32);
+        atomic_store(&g_app_packed, expect);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        uint64_t app = candidates[i], copy = 0;
+        if (app && guest_read(app + 0x744, &copy, sizeof copy) && copy == expect &&
+            guest_app_is_ours(app)) {
+            atomic_store(&g_app_object, app);
+            tl_log_line("pvz2: iOS validated the app geometry for surface resize");
+            return;
+        }
+    }
+}
+#endif
+
 /* Tell the guest the new screen size, so that it uses it: the stores are in
  * the app object the guest reads at start-up, and they are what the guest's
  * own SetWidthHeight would have computed (the RE lane's recipe). This runs on
@@ -5814,8 +5867,10 @@ static bool guest_tell_screen_size(int w, int h)
         tl_log_line("pvz2: the guest's app object at %p is not the object any more -- nothing is written",
                     (void *)app);
         atomic_store(&g_app_object, 0);
+#if !TARGET_OS_IPHONE
         static int refinds;
         if (refinds++ < 6) start_app_finder();   /* a block that will not hold still is given up */
+#endif
         return false;
     }
     bool ok = true;
@@ -5952,6 +6007,7 @@ static void *gl_main(void *arg)
                     P.w, P.h);
         return NULL;
     }
+    atomic_store(&P.start_wh, ((uint64_t)(uint32_t)P.w << 32) | (uint32_t)P.h);
     /* The window knows the size before the surface is made: on Windows the
      * window surface may keep a fixed size (the host's launch boost), and the
      * guest's ANativeWindow has to report the same size. */
@@ -5994,13 +6050,26 @@ static void *gl_main(void *arg)
 
     /* The guest's app object is looked for on a thread of its own: it takes a
      * moment, and the game must not stop for it. */
+#if !TARGET_OS_IPHONE
     start_app_finder();
+#endif
 
     nb_independent_setup();
 
     atomic_store(&P.running, true);
     atomic_store(&P.loop_running, true);
     while (atomic_load(&P.running)) {
+#if TARGET_OS_IPHONE
+        if (atomic_load(&g_resize_probe) && !atomic_load(&g_resize_rejected) &&
+            !atomic_load(&g_app_object) && tl_pvz2_started()) {
+            static double next_probe;
+            double now = now_s();
+            if (now >= next_probe) {
+                next_probe = now + 1.0;
+                ios_find_resize_app();
+            }
+        }
+#endif
         /* A window resize: the surface is a new size, and the guest is told, the
          * way Android tells it -- onSurfaceChanged -> Native_onSurfaceChanged(w, h),
          * which is what makes the engine lay its UI out again. */
@@ -6009,6 +6078,19 @@ static void *gl_main(void *arg)
          * that was never asked for. */
         uint64_t wh = atomic_load(&P.want_wh);
         int want_w = (int)(wh >> 32), want_h = (int)(wh & 0xffffffffu);
+#if TARGET_OS_IPHONE
+        if (want_w > 0 && want_h > 0 && (want_w != P.w || want_h != P.h)) {
+            if (surface_size_ok(want_w, want_h) && guest_tell_screen_size(want_w, want_h)) {
+                atomic_store(&g_told_size, wh);
+            } else {
+                /* Keep drawing at the last known layout and let the host
+                 * restore the drawable to it. */
+                atomic_store(&P.want_wh, 0);
+                atomic_store(&g_resize_rejected, true);
+                want_w = want_h = 0;
+            }
+        }
+#endif
         if (want_w > 0 && want_h > 0 && (want_w != P.w || want_h != P.h)) {
             tl_log_line("pvz2: the surface is now %dx%d (it was %dx%d)", want_w, want_h, P.w, P.h);
             P.w = want_w; P.h = want_h;
@@ -6028,9 +6110,11 @@ static void *gl_main(void *arg)
              * size it read at start-up is still in its app object, and nothing
              * on the surface-change path re-reads it (the RE lane's write-up:
              * $D/swarm/R/SURFACE-RESIZE.md). */
+#if !TARGET_OS_IPHONE
             if (guest_tell_screen_size(want_w, want_h))
                 atomic_store(&g_told_size, ((unsigned long long)(uint32_t)want_w << 32)
                                            | (uint32_t)want_h);
+#endif
             if (changed) {
                 tl_log_line("pvz2: Native_onSurfaceChanged(%d,%d)", P.w, P.h);
                 changed(tl_jni_env(), P.view, P.w, P.h);
@@ -6065,6 +6149,7 @@ static void *gl_main(void *arg)
          * the guest is told the size it has not been told yet. The retry is
          * not on every frame: a failed tell is a handful of system calls and
          * a line in the log, and at sixty frames a second that is a flood. */
+#if !TARGET_OS_IPHONE
         if (atomic_load(&g_app_object)) {
             /* The wanted size is read again here: the copy at the top of the
              * loop can be a frame old, and a resize that lands in between
@@ -6086,6 +6171,7 @@ static void *gl_main(void *arg)
                 }
             }
         }
+#endif
         /* The lifecycle request is handled even while the loop is paused --
          * that is exactly when the guest is told it is going away, and it must
          * save before iOS can kill the app. */
@@ -6211,7 +6297,13 @@ static void *gl_main(void *arg)
             }
         }
         if (tl_jni_pending()) tl_jni_clear();
+#if TARGET_OS_IPHONE
+        uint64_t frame_size = ((uint64_t)(uint32_t)P.w << 32) | (uint32_t)P.h;
+        if (swapBuffers(dpy, surf) && atomic_load(&g_told_size) == frame_size)
+            atomic_store(&g_presented_size, frame_size);
+#else
         swapBuffers(dpy, surf);
+#endif
         if (!atomic_load(&g_started)) {
             static double last, smooth_since;
 #ifdef _WIN32
@@ -6324,6 +6416,25 @@ void tl_pvz2_set_surface_size(int w, int h)
     if (w <= 0 || h <= 0) return;
     atomic_store(&P.want_wh, ((uint64_t)(uint32_t)w << 32) | (uint32_t)h);
 }
+
+#if TARGET_OS_IPHONE
+bool tl_pvz2_can_resize_surface(void)
+{
+    if (atomic_load(&g_resize_rejected)) return false;
+    atomic_store(&g_resize_probe, true);
+    return atomic_load(&g_app_object) != 0;
+}
+
+bool tl_pvz2_surface_resize_rejected(void)
+{
+    return atomic_load(&g_resize_rejected);
+}
+
+bool tl_pvz2_surface_presented(int w, int h)
+{
+    return atomic_load(&g_presented_size) == (((uint64_t)(uint32_t)w << 32) | (uint32_t)h);
+}
+#endif
 
 /* The touches the HOST injected (the shortcuts), and the ones that are still
  * down. A touch that is left down in the guest is a finger the player cannot
@@ -6713,7 +6824,6 @@ void tl_pvz2_lifecycle_foreground(void) { lifecycle_request(2); }
  *      jobs;
  *   4. the pump, which runs them.
  */
-#define GUEST_DRIVER_GLOBAL     0x25a4e50    /* the driver's own global */
 #define GUEST_ORIENTATION_CACHE 0x2555610    /* the orientation the guest believes in */
 #define GUEST_SET_WIDTH_HEIGHT  0x93ead0     /* LawnApp::SetWidthHeight(app, height) */
 
