@@ -4305,7 +4305,9 @@ static atomic_ullong g_app_packed;
 /* Whether the search for the app object is going on. It can be asked for
  * again: the guest can free the object, and then it has to be found once
  * more. */
+#if !TARGET_OS_IPHONE
 static atomic_int g_finder_running;
+#endif
 
 /* The app's own size, as the host knows it: the guest's size when the object
  * was found, and the size the host wrote after that. The host needs it to

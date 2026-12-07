@@ -303,7 +303,6 @@ done:
 static tl_ga_config g_cfg;
 static atomic_bool g_ready;
 static int g_w, g_h;
-static int g_display_w, g_display_h;
 static UIWindowScene *g_scene;
 static int g_orientation = 4;          /* the guest's vocabulary: 4 landscape, 3 landscape flipped */
 static UIDeviceOrientation _last_device_orientation = UIDeviceOrientationUnknown;
@@ -540,7 +539,8 @@ static NSString *ios_badge_label(int i)
     NSMapTable<UITouch *, NSNumber *> *_ids;
     __weak UITouch *_carrier;
     BOOL _launchPrepared;
-    BOOL _compactAtLaunch;
+    BOOL _expandedAtLaunch;
+    int _outerWidth, _outerHeight;
     BOOL _resizePending;
     int _previousWidth, _previousHeight;
     int _candidateWidth, _candidateHeight;
@@ -561,7 +561,7 @@ static NSString *ios_badge_label(int i)
         CAMetalLayer *metal = [CAMetalLayer layer];
         metal.pixelFormat = MTLPixelFormatBGRA8Unorm;
         metal.framebufferOnly = YES;
-        metal.contentsScale = [UIScreen mainScreen].scale;
+        metal.contentsScale = fmax(1, self.traitCollection.displayScale);
         /* The drawable starts at the game's launch size. */
         metal.drawableSize = CGSizeMake(g_w, g_h);
         /* The layer is the game's own size, in points: a CAMetalLayer draws a
@@ -657,21 +657,20 @@ static NSString *ios_badge_label(int i)
     [super pressesBegan:presses withEvent:event];
 }
 
-/* A compact landscape phone window needs a different guest layout from a
- * conventional phone display. Use the scene's actual view, including when
- * UIKit keeps the same UIScreen object through the change. */
-- (BOOL)hasCompactPhoneWindow
+/* Both dimensions are regular on the Duo's expanded display. Its outer
+ * landscape display is compact in both, even at a similar aspect ratio. */
+- (BOOL)hasExpandedPhoneWindow
 {
-    CGSize size = self.bounds.size;
-    return self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
-           size.height > 0 && size.width >= size.height &&
-           size.width / size.height < 16.0 / 9.0 - 0.01;
+    UITraitCollection *traits = self.traitCollection;
+    return traits.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+           traits.horizontalSizeClass == UIUserInterfaceSizeClassRegular &&
+           traits.verticalSizeClass == UIUserInterfaceSizeClassRegular;
 }
 
 - (CGRect)presentationBounds
 {
-    if ([self hasCompactPhoneWindow]) return UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
-    if (_compactAtLaunch) {
+    if ([self hasExpandedPhoneWindow]) return UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
+    if (_expandedAtLaunch) {
         /* The guest reads its cutout once at boot. When it booted inside the safe
          * area, keep the outer display's cutout clear through presentation. */
         UIEdgeInsets safe = self.safeAreaInsets;
@@ -683,17 +682,16 @@ static NSString *ios_badge_label(int i)
 - (void)phoneSurfaceWidth:(int *)width height:(int *)height
 {
     CGSize size = self.bounds.size;
-    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
-        size.height <= 0 || size.width < size.height) return;
-    if (![self hasCompactPhoneWindow] && g_display_h >= 100 &&
-        (double)g_display_w / g_display_h >= 16.0 / 9.0 - 0.01) {
-        *width = g_display_w;
-        *height = g_display_h;
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
+    BOOL expanded = [self hasExpandedPhoneWindow];
+    if (!expanded && _outerWidth >= 100 && _outerHeight >= 100) {
+        *width = _outerWidth;
+        *height = _outerHeight;
         return;
     }
-    CGSize area = [self presentationBounds].size;
-    CGFloat scale = self.window.windowScene.screen.nativeScale;
-    if (scale <= 0) scale = self.metal.contentsScale;
+    if (!expanded && size.width < size.height) return;
+    CGSize area = expanded ? [self presentationBounds].size : size;
+    CGFloat scale = fmax(1, self.traitCollection.displayScale);
     /* These are the bounds used by the desktop host's Adapt mode. */
     tl_viewport_adapt_pixels(area.width, area.height, scale, 4.0 / 3.0, 21.0 / 9.0,
                              width, height);
@@ -701,7 +699,11 @@ static NSString *ios_badge_label(int i)
 
 - (void)prepareLaunchSurface
 {
-    _compactAtLaunch = [self hasCompactPhoneWindow];
+    _expandedAtLaunch = [self hasExpandedPhoneWindow];
+    if (!_expandedAtLaunch) {
+        _outerWidth = g_w;
+        _outerHeight = g_h;
+    }
     [self phoneSurfaceWidth:&g_w height:&g_h];
     [self updateViewport:"before starting the game"];
     [self updateSafeInsets];
@@ -759,9 +761,11 @@ static NSString *ios_badge_label(int i)
         _resizePending = YES;
     }
     CAMetalLayer *m = self.metal;
+    CGFloat contentsScale = fmax(1, self.traitCollection.displayScale);
     if (!resize && CGRectEqualToRect(r, _viewport) &&
+        m.contentsScale == contentsScale &&
         CGSizeEqualToSize(m.drawableSize, CGSizeMake(g_w, g_h))) return;
-    tl_viewport_present_rect(m, r, g_w, g_h, m.contentsScale);
+    tl_viewport_present_rect(m, r, g_w, g_h, contentsScale);
     _viewport = r;
     if (resize) tl_pvz2_set_surface_size(g_w, g_h);
     tl_log_line("ios: the viewport is %.0fx%.0f at (%.0f,%.0f) in a %.0fx%.0f window, "
@@ -939,7 +943,7 @@ static UIInterfaceOrientationMask allowed_orientations(void)
 @interface PVZ2ViewController : UIViewController
 @end
 @implementation PVZ2ViewController
-- (void)loadView { self.view = [[PVZ2View alloc] initWithFrame:[UIScreen mainScreen].bounds]; }
+- (void)loadView { self.view = [[PVZ2View alloc] initWithFrame:CGRectZero]; }
 - (void)viewDidLoad { [super viewDidLoad]; keyboard_install(self.view); }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
 {
@@ -1969,8 +1973,8 @@ static NSDictionary *obb_info(void)
         int dw = 0, dh = 0;
         display_size_pixels(windowScene, &dw, &dh);
         if (dw >= 100 && dh >= 100) {
-            g_w = g_display_w = dw;
-            g_h = g_display_h = dh;
+            g_w = dw;
+            g_h = dh;
             tl_log_line("ios: the guest's surface is created at %dx%d from the display", g_w, g_h);
             tl_pvz2_set_surface_size(g_w, g_h);
         }
@@ -2017,8 +2021,7 @@ static NSDictionary *obb_info(void)
     {
         int dw = 0, dh = 0;
         display_size_pixels(windowScene, &dw, &dh);
-        g_w = g_display_w = dw;
-        g_h = g_display_h = dh;
+        g_w = dw; g_h = dh;
         if (g_w >= 100 && g_h >= 100)
             tl_log_line("ios: the guest's surface is created at %dx%d from the display", g_w, g_h);
         else
@@ -2150,7 +2153,7 @@ static NSDictionary *obb_info(void)
                 (long)windowScene.interfaceOrientation, g_orientation);
 
     self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
-    self.window.frame = full;
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) self.window.frame = full;
     self.window.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     /* The geometry, every second: the signal the window-aspect experiment
      * reads (in the compatibility mode the size never changes; in the free
